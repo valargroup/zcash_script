@@ -36,11 +36,11 @@ fn bindgen_headers() -> Result<()> {
         // included header files changed.
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         // This can be removed once rust-lang/rust-bindgen#3049 is fixed.
-        .rust_target(
-            env!("CARGO_PKG_RUST_VERSION")
-                .parse()
-                .expect("Cargo ‘rust-version’ is a valid value"),
-        )
+        // Older `bindgen` versions pulled in transitively by downstream crates
+        // only know stable Rust targets up to whatever they shipped with, so a
+        // newer `rust-version` can fail to parse. Use bindgen's default target
+        // in that case instead of aborting the build.
+        .rust_target(env!("CARGO_PKG_RUST_VERSION").parse().unwrap_or_default())
         .use_core()
         // Finish the builder and generate the bindings.
         .generate()
