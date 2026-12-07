@@ -104,8 +104,10 @@ pub const OP_CHECKPQSIGADD: u8 = 0xbc;
 /// The only hash type a non-empty PQ signature may name, in its last byte.
 pub const SIGHASH_ALL: u8 = 0x01;
 
-/// The largest input script, every argument and the final pushed body included.
-pub const MAX_INPUT_SCRIPT_BYTES: usize = 512 * 1024;
+/// The largest input script, including all arguments and the final pushed body.
+/// It fits twenty Bonsai signature pushes and a maximum-size body, or twenty-two
+/// pushes with a smaller body. [`MAX_INPUT_CHECKS`] still limits checks to twenty.
+pub const MAX_INPUT_SCRIPT_BYTES: usize = 170 * 1024;
 /// One Bonsai signature and its hash type byte, the largest argument an input script may push.
 pub const MAX_ARGUMENT_BYTES: usize = 7_813;
 /// Combined primary and alternate stack payload bytes, checked after every opcode.
@@ -961,6 +963,18 @@ mod tests {
     }
 
     #[test]
+    fn twenty_signature_pushes_fit_with_a_maximum_size_body() {
+        let mut input = push_len(MAX_ARGUMENT_BYTES).repeat(20);
+        input.extend(push_len(MAX_BODY_BYTES));
+        assert_eq!(input.len(), 166_323);
+        // Room for other arguments.
+        assert_eq!(MAX_INPUT_SCRIPT_BYTES - input.len(), 7_757);
+        let scanned = SpendingInput::scan(&input).unwrap();
+        assert_eq!(scanned.body().len(), MAX_BODY_BYTES);
+        assert_eq!(parse_input_stack(scanned.arguments()).unwrap().len(), 20);
+    }
+
+    #[test]
     fn complete_serialized_input_fits_at_the_byte_boundary() {
         let mut input = Vec::new();
         let mut full_pushes = 0;
@@ -977,7 +991,8 @@ mod tests {
             MAX_INPUT_SCRIPT_BYTES - input.len() - 3 - revealed.len(),
         ));
         input.extend(revealed);
-        assert_eq!(input.len(), MAX_INPUT_SCRIPT_BYTES);
+        assert_eq!(full_pushes, 22);
+        assert_eq!(input.len(), 174_080);
         let scanned = SpendingInput::scan(&input).unwrap();
         assert_eq!(scanned.body(), &program[..]);
         let check = |input: &[u8]| {

@@ -15,8 +15,8 @@ use core::num::NonZeroUsize;
 
 use super::{
     check_tests::push, eval_script, signature_check_count, CheckBudget, Error, SignatureChecker,
-    SpendingInput, MAX_ARGUMENT_BYTES, MAX_BODY_BYTES, MAX_INPUT_CHECKS, MAX_STACK_BYTES,
-    OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
+    SpendingInput, MAX_ARGUMENT_BYTES, MAX_BODY_BYTES, MAX_INPUT_CHECKS, MAX_INPUT_SCRIPT_BYTES,
+    MAX_STACK_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
 };
 use crate::{interpreter, script};
 
@@ -35,6 +35,7 @@ const OP_NOTIF: u8 = 0x64;
 const OP_ENDIF: u8 = 0x68;
 const OP_RETURN: u8 = 0x6a;
 const OP_TOALTSTACK: u8 = 0x6b;
+const OP_2DROP: u8 = 0x6d;
 const OP_DROP: u8 = 0x75;
 const OP_DUP: u8 = 0x76;
 const OP_NIP: u8 = 0x77;
@@ -638,5 +639,32 @@ fn check_budget_and_thresholds() {
             signature_check_count(&script::Code(body), check_budget(input.len())),
             MAX_INPUT_CHECKS as u32
         );
+    }
+}
+
+/// The input script cap of 174,080 bytes, which counts the arguments, the body and their push
+/// encodings.
+#[test]
+fn input_script_size_boundary() {
+    assert_eq!(MAX_INPUT_SCRIPT_BYTES, 174_080);
+    // As many signature-sized arguments as fit, then a filler argument that brings the input
+    // script to the length under test. The body drops them all.
+    let full = MAX_INPUT_SCRIPT_BYTES / push(&[0; MAX_ARGUMENT_BYTES]).len();
+    assert_eq!(full, 22);
+    let mut body = vec![OP_2DROP; (full + 1) / 2];
+    body.extend(vec![OP_DROP; (full + 1) % 2]);
+    body.push(OP_1);
+    let fixed = input_script(&vec![vec![7; MAX_ARGUMENT_BYTES]; full], &body).len();
+    for (input_bytes, expected) in [
+        (MAX_INPUT_SCRIPT_BYTES - 1, Ok(true)),
+        (MAX_INPUT_SCRIPT_BYTES, Ok(true)),
+        (MAX_INPUT_SCRIPT_BYTES + 1, Err(Error::InputSize)),
+    ] {
+        // The filler's push prefix takes three bytes.
+        let mut arguments = vec![vec![7; MAX_ARGUMENT_BYTES]; full];
+        arguments.push(vec![7; input_bytes - fixed - 3]);
+        let input = input_script(&arguments, &body);
+        assert_eq!(input.len(), input_bytes);
+        assert_eq!(spend_raw(&input), expected, "{input_bytes} bytes");
     }
 }

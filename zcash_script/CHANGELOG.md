@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     signature size of its input script, and at most `pq::MAX_INPUT_CHECKS` (20).
     `pq::signature_check_count`, an input's signature operation count, is the smaller of its
     checking opcodes and its budget.
-  - `pq::MAX_INPUT_SCRIPT_BYTES` (512 KiB), `pq::MAX_ARGUMENT_BYTES` (7,813),
+  - `pq::MAX_INPUT_SCRIPT_BYTES` (174,080), `pq::MAX_ARGUMENT_BYTES` (7,813),
     `pq::MAX_BODY_BYTES` (10,000) and `pq::MAX_STACK_BYTES` (1 MiB) bound a PQ input script and its
     evaluation.
 - `interpreter::Error::{PqCheckBudget, PqLegacyCheckSig, PqMinimalIf, PqMultisig, PqNullFail,
