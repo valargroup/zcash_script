@@ -32,10 +32,25 @@
 //! `CHECKMULTISIGVERIFY` are invalid wherever they appear in a PQ script, executed or not,
 //! so no opcode means one thing in a legacy script and another here.
 //!
-//! `CHECKPQSIGADD` (Bitcoin's BIP 342 `CHECKSIGADD`) is the threshold primitive. A k-of-n gives
-//! every key its own slot, and each slot holds a signature or an empty item, so it runs
-//! exactly k checks for k signatures. A non-empty signature that fails makes the spend
-//! invalid; only an empty one is false.
+//! The signature checks a spend may run are bounded by its size. A legacy script can check
+//! one signature many times, by copying it or through the key trials of `CHECKMULTISIG`,
+//! so the number of checks a block demands is not bounded by how many signatures fit in it.
+//! Here:
+//!
+//! - `CHECKPQSIGADD` (Bitcoin's BIP 342 `CHECKSIGADD`) is the threshold primitive. A k-of-n
+//!   gives every key its own slot, and each slot holds a signature or an empty item, so it
+//!   runs exactly k checks for k signatures.
+//! - A non-empty signature that fails makes the spend invalid; only an empty one is false.
+//! - Every check run with a non-empty signature costs [`CheckBudget`]'s per-check bytes, one
+//!   signature's worth, and a spend whose checks cost more than its input is invalid. An
+//!   honest check is paid for by its own signature; a copy is a check with no bytes behind
+//!   it. So a block can never demand more checks than its size divided by the signature
+//!   size, however its scripts are written.
+//! - No input runs more than [`MAX_INPUT_CHECKS`] such checks, however large it is. Legacy
+//!   consensus caps a `CHECKMULTISIG` threshold at twenty keys; a PQ script has no such
+//!   opcode, so the cap is on the input. It also bounds how many checks one input runs in
+//!   sequence, and so how much of a block's verification it can keep from running in
+//!   parallel.
 //!
 //! ## How a spend runs
 //!
@@ -50,13 +65,15 @@
 //!    to `0xbc` become PQ checks (`PqCheckOpcode`), the legacy signature checks are
 //!    refused (`reject_legacy_signature_checks`), and every other opcode keeps its legacy
 //!    meaning.
-//! 3. The shared evaluation loop runs those instructions. A PQ check goes to `PqChecker`,
-//!    which requires `SIGHASH_ALL` before the caller's [`SignatureChecker`] does the
-//!    cryptography. An executed `IF` or `NOTIF` must take an empty item or `0x01`
+//! 3. The shared evaluation loop runs those instructions. A PQ check goes to
+//!    `BudgetedChecker`, which charges it to the spend's [`CheckBudget`] and requires
+//!    `SIGHASH_ALL` before the caller's [`SignatureChecker`] does the cryptography. An
+//!    executed `IF` or `NOTIF` must take an empty item or `0x01`
 //!    (`reject_non_minimal_if_argument`).
 //! 4. The spend is valid only if exactly one item is left, and it is true.
 
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use crate::{
     interpreter::{self, Flags, Stack},
@@ -96,6 +113,8 @@ pub const MAX_STACK_BYTES: usize = 1024 * 1024;
 /// The largest body, the script an output commits to. It keeps the existing script-size
 /// bound.
 pub const MAX_BODY_BYTES: usize = script::Code::MAX_SIZE;
+/// The most checks with a non-empty signature one input may run, whatever its size.
+pub const MAX_INPUT_CHECKS: usize = 20;
 
 /// Failure before or during PQ script execution.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -140,8 +159,9 @@ pub trait SignatureChecker {
     /// An empty `signature` is how a key declines to sign: return `Ok(false)` for it, without
     /// cryptography, once the key is known to be well formed. Any `Err` aborts the spend.
     ///
-    /// The evaluator aborts the spend with [`interpreter::Error::PqNullFail`] when this
-    /// returns false for a non-empty signature.
+    /// The evaluator charges every non-empty signature to the input's [`CheckBudget`] before
+    /// calling this, and aborts the spend with [`interpreter::Error::PqNullFail`] when this
+    /// returns false for one.
     fn check_signature(
         &self,
         signature: &[u8],
@@ -174,20 +194,55 @@ impl SignatureChecker for interpreter::NullSignatureChecker {
     }
 }
 
-/// The caller's [`SignatureChecker`], wrapped with the rules every PQ check opcode shares: a
-/// non-empty signature must name `SIGHASH_ALL`, and must then be valid.
-struct PqChecker<'a> {
-    /// The checker the caller supplied, which does the cryptography and the locktime.
-    caller_checker: &'a dyn SignatureChecker,
+/// The signature checks a spend may run: one per signature's worth of its input script, and
+/// never more than [`MAX_INPUT_CHECKS`].
+///
+/// Only checks given a non-empty signature are charged; an empty one runs no cryptography.
+/// The bytes counted are the whole input script, arguments and body, without its length
+/// prefix, so a spend can raise its budget only by carrying bytes, at the same rate a real
+/// signature would. That is what bounds a block's checks by its size, whatever its scripts do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckBudget {
+    max_checks: usize,
 }
 
-impl PqChecker<'_> {
+impl CheckBudget {
+    /// The budget of an input script of `input_bytes`, where each check costs
+    /// `signature_bytes`, capped at [`MAX_INPUT_CHECKS`].
+    pub const fn new(input_bytes: usize, signature_bytes: core::num::NonZeroUsize) -> Self {
+        let by_size = input_bytes / signature_bytes.get();
+        Self {
+            max_checks: if by_size < MAX_INPUT_CHECKS {
+                by_size
+            } else {
+                MAX_INPUT_CHECKS
+            },
+        }
+    }
+
+    /// The most checks with a non-empty signature a spend under this budget may run.
+    pub const fn max_checks(&self) -> usize {
+        self.max_checks
+    }
+}
+
+/// The caller's [`SignatureChecker`], wrapped with the rules every PQ check opcode
+/// shares: a non-empty signature is charged to the spend's budget before any cryptography
+/// runs, must name `SIGHASH_ALL`, and must then be valid.
+struct BudgetedChecker<'a> {
+    /// The checker the caller supplied, which does the cryptography and the locktime.
+    caller_checker: &'a dyn SignatureChecker,
+    /// How many more checks with a non-empty signature this spend may run.
+    checks_left: Cell<usize>,
+}
+
+impl BudgetedChecker<'_> {
     /// Checks one signature for a PQ check opcode, returning whether the key signed.
     ///
-    /// An empty `signature` is the key declining to sign: it returns false. A non-empty one
-    /// must name `SIGHASH_ALL`, and aborts the spend if it does not verify, so for a non-empty
-    /// signature the only result is `true`.
-    fn check(
+    /// An empty `signature` is the key declining to sign: it is free and returns false.
+    /// A non-empty one is charged to the budget, must name `SIGHASH_ALL`, and aborts the
+    /// spend if it does not verify, so for a non-empty signature the only result is `true`.
+    fn charge_and_check(
         &self,
         signature: &[u8],
         public_key: &[u8],
@@ -201,8 +256,16 @@ impl PqChecker<'_> {
                 .check_signature(signature, public_key, script_code)
                 .map(|_| false);
         };
-        // Before the caller's checker, so every implementer gets the rule. Decoded strictly
-        // first, so a byte that is no hash type at all is reported as that.
+        // Charge first, so a check over budget never reaches the cryptography.
+        let checks_left = self
+            .checks_left
+            .get()
+            .checked_sub(1)
+            .ok_or(interpreter::Error::PqCheckBudget)?;
+        self.checks_left.set(checks_left);
+        // After the charge, so a check over budget reports the budget whatever its hash type,
+        // and before the caller's checker, so every implementer gets the rule. Decoded
+        // strictly first, so a byte that is no hash type at all is reported as that.
         let hash_type = signature::HashType::from_bits(i32::from(hash_type_byte), true)
             .map_err(|e| interpreter::Error::from(signature::Error::from(e)))?;
         if hash_type.raw_bits() != i32::from(SIGHASH_ALL) {
@@ -220,10 +283,10 @@ impl PqChecker<'_> {
 }
 
 /// What the shared opcodes see: the caller's locktime check, and no signature check at all.
-impl interpreter::SignatureChecker for PqChecker<'_> {
+impl interpreter::SignatureChecker for BudgetedChecker<'_> {
     /// Never true. A PQ script has no opcode that reaches it, since the legacy checking
     /// opcodes are refused before evaluation; a path that did would fail rather than run a
-    /// check outside the PQ rules.
+    /// check outside the budget.
     fn check_sig(&self, _: &signature::Decoded, _: &[u8], _: &script::Code) -> bool {
         false
     }
@@ -268,11 +331,11 @@ impl PqCheckOpcode {
     /// pushes the result.
     ///
     /// An empty signature is false and runs no cryptography. A non-empty one has to be
-    /// valid, as [`PqChecker`] enforces, so `CHECKPQSIGADD`'s count is exactly the number of
+    /// valid, as [`BudgetedChecker`] enforces, so `CHECKPQSIGADD`'s count is exactly the number of
     /// signatures supplied. Its `n` is a minimally encoded number of at most four bytes.
     fn run_on_stack(
         self,
-        checker: &PqChecker<'_>,
+        checker: &BudgetedChecker<'_>,
         script: &script::Code,
         stack: &mut Stack<Vec<u8>>,
     ) -> Result<(), interpreter::Error> {
@@ -281,7 +344,7 @@ impl PqCheckOpcode {
             Self::Sig | Self::SigVerify => {
                 let public_key = stack.pop()?;
                 let signature = stack.pop()?;
-                let signed = checker.check(&signature, &public_key, script)?;
+                let signed = checker.charge_and_check(&signature, &public_key, script)?;
                 if self == Self::Sig {
                     stack.push(if signed { alloc::vec![1] } else { Vec::new() });
                     Ok(())
@@ -297,7 +360,7 @@ impl PqCheckOpcode {
                 let public_key = stack.pop()?;
                 let count = num::parse(&stack.pop()?, true, None)?;
                 let signature = stack.pop()?;
-                let signed = checker.check(&signature, &public_key, script)?;
+                let signed = checker.charge_and_check(&signature, &public_key, script)?;
                 stack.push(num::serialize(count + i64::from(signed)));
                 Ok(())
             }
@@ -306,7 +369,7 @@ impl PqCheckOpcode {
 }
 
 /// An instruction of a PQ script: an opcode with its legacy meaning, or a PQ signature
-/// check bound to the spend's checker.
+/// check bound to the spend's budgeted checker.
 ///
 /// [`PqInstruction::from_parsed_opcode`] builds one from each opcode the shared parser
 /// decodes, and the shared evaluation loop runs it as a [`script::iter::Instruction`].
@@ -316,8 +379,8 @@ impl PqCheckOpcode {
 enum PqInstruction<'a> {
     /// An opcode a PQ script shares with legacy scripts, run with its legacy meaning.
     SharedOpcode(PossiblyBad),
-    /// A PQ signature check, checked by the spend's checker.
-    PqCheck(PqCheckOpcode, &'a PqChecker<'a>),
+    /// A PQ signature check, charged to and checked by the spend's checker.
+    PqCheck(PqCheckOpcode, &'a BudgetedChecker<'a>),
 }
 
 impl<'a> PqInstruction<'a> {
@@ -329,7 +392,7 @@ impl<'a> PqInstruction<'a> {
     /// executed.
     fn from_parsed_opcode(
         op: PossiblyBad,
-        checker: &'a PqChecker<'a>,
+        checker: &'a BudgetedChecker<'a>,
     ) -> Result<Self, script::Error> {
         match op {
             PossiblyBad::Bad(Bad::Unknown(byte)) => match PqCheckOpcode::from_byte(byte) {
@@ -407,11 +470,11 @@ impl script::iter::Instruction for PqInstruction<'_> {
                 opcode::Evaluable::eval(op, flags, script, checker, state)
             }
             Self::SharedOpcode(op) => opcode::Evaluable::eval(op, flags, script, checker, state),
-            Self::PqCheck(check, pq_checker) => {
+            Self::PqCheck(check, budgeted_checker) => {
                 // An operation like any other, counted whether or not its branch executes.
                 state.increment_op_count(1)?;
                 if interpreter::should_exec(&state.vexec) {
-                    check.run_on_stack(pq_checker, script, &mut state.stack)?;
+                    check.run_on_stack(budgeted_checker, script, &mut state.stack)?;
                 }
                 Ok(state)
             }
@@ -419,14 +482,25 @@ impl script::iter::Instruction for PqInstruction<'_> {
     }
 }
 
-/// Counts the signature checks a PQ script can run: every `CHECKPQSIG`, `CHECKPQSIGVERIFY`
-/// and `CHECKPQSIGADD`, in every branch.
+/// Counts the signature operations a PQ input adds to its block: the checking opcodes in
+/// its body, or the checks its `budget` pays for, whichever is fewer.
 ///
-/// Scripts have no loops, and a PQ script has no other checking opcode, so each of these
-/// runs at most once and this is an upper bound, not an estimate. The legacy counter reads
-/// these bytes as unknown opcodes and counts nothing for them, so it must not be used for a
-/// PQ script. Counting stops where parsing does; such a script cannot be spent.
-pub fn signature_check_count(program: &script::Code) -> u32 {
+/// Both are upper bounds. A body has no loops and no other checking opcode, so each checking
+/// opcode runs at most once, and no check beyond the budget runs. So a 2-of-20 spent with two
+/// signatures counts 2, and a body that checks one signature many times counts what its
+/// bytes pay for. The legacy counter must not be used for a PQ input: it stops at the
+/// input's large pushes, and it reads the PQ checking opcodes as unknown opcodes worth
+/// nothing.
+///
+/// `budget` comes from the whole input script, as for [`eval_script`].
+pub fn signature_check_count(program: &script::Code, budget: CheckBudget) -> u32 {
+    let budget = u32::try_from(budget.max_checks()).unwrap_or(u32::MAX);
+    checking_opcode_count(program).min(budget)
+}
+
+/// Counts every `CHECKPQSIG`, `CHECKPQSIGVERIFY` and `CHECKPQSIGADD` in a PQ script, in every
+/// branch. Counting stops where parsing does; such a script cannot be spent.
+fn checking_opcode_count(program: &script::Code) -> u32 {
     let mut count = 0;
     for instruction in program.parse() {
         match instruction {
@@ -545,6 +619,7 @@ fn parse_input_stack(mut bytes: &[u8]) -> Result<Stack<Vec<u8>>, Error> {
 pub struct SpendingInput<'a> {
     arguments: &'a [u8],
     body: PushedValue<'a>,
+    len: usize,
 }
 
 impl<'a> SpendingInput<'a> {
@@ -578,7 +653,17 @@ impl<'a> SpendingInput<'a> {
         if body.as_bytes().len() > MAX_BODY_BYTES {
             return Err(script::Error::ScriptSize(Some(body.as_bytes().len())).into());
         }
-        Ok(Self { arguments, body })
+        Ok(Self {
+            arguments,
+            body,
+            len: input.len(),
+        })
+    }
+
+    /// The input script's length, arguments and body included, without its length prefix:
+    /// what a [`CheckBudget`] for this spend is made from.
+    pub fn input_bytes(&self) -> usize {
+        self.len
     }
 
     /// Returns the final pushed item, the body: the script the output commits to.
@@ -597,16 +682,20 @@ impl<'a> SpendingInput<'a> {
 ///
 /// The caller selects the verifier; no script bytes can select or downgrade it.
 /// A false final stack item returns `Ok(false)`; parsing/encoding errors, failed VERIFY
-/// operations and a failed non-empty signature abort. Unlike the legacy evaluator, a final
-/// stack holding anything other than exactly one item aborts, so leftover or prepended
-/// arguments are rejected rather than ignored. Non-minimal pushes in the input abort before
-/// execution. Absolute locktimes use the caller's checker. No relay-policy flags are added.
+/// operations, a failed non-empty signature and a check over `budget` abort. Unlike the
+/// legacy evaluator, a final stack holding anything other than exactly one item aborts, so
+/// leftover or prepended arguments are rejected rather than ignored. Non-minimal pushes in
+/// the input abort before execution. Absolute locktimes use the caller's checker. No
+/// relay-policy flags are added.
 ///
 /// `input` is the arguments alone, [`SpendingInput::arguments`], and `program` is the body.
+/// `budget` should come from the whole input script, which `input` is not; see
+/// [`SpendingInput::input_bytes`].
 pub fn eval_script(
     input: &[u8],
     program: &script::Code,
     checker: &dyn SignatureChecker,
+    budget: CheckBudget,
 ) -> Result<bool, Error> {
     // Bound both byte streams before allocating argument values or executing anything.
     if input.len() > MAX_INPUT_SCRIPT_BYTES {
@@ -615,15 +704,16 @@ pub fn eval_script(
     if program.0.len() > MAX_BODY_BYTES {
         return Err(script::Error::ScriptSize(Some(program.0.len())).into());
     }
-    let pq_checker = PqChecker {
+    let budgeted_checker = BudgetedChecker {
         caller_checker: checker,
+        checks_left: Cell::new(budget.max_checks()),
     };
     // The shared parser decodes each opcode, and the PQ meaning is given to it just before
     // the shared loop runs it, so every opcode is mapped, in executed branches or not.
     let pq_instructions = program.parse().map(|parsed| {
         parsed
             .map_err(script::Error::Opcode)
-            .and_then(|op| PqInstruction::from_parsed_opcode(op, &pq_checker))
+            .and_then(|op| PqInstruction::from_parsed_opcode(op, &budgeted_checker))
     });
     let stack = script::iter::eval(
         pq_instructions,
@@ -633,7 +723,7 @@ pub fn eval_script(
         Flags::CHECKLOCKTIMEVERIFY | Flags::MinimalData,
         program,
         parse_input_stack(input)?,
-        &pq_checker,
+        &budgeted_checker,
         Some(MAX_STACK_BYTES),
     )?;
     // Exactly one item, so neither an extra argument nor an unconsumed result can be
@@ -658,6 +748,9 @@ mod tests {
 
     use super::*;
     use crate::interpreter::NullSignatureChecker;
+
+    /// No check with a non-empty signature may run.
+    const NO_CHECKS: CheckBudget = CheckBudget::new(0, core::num::NonZeroUsize::MIN);
 
     /// The shortest push of a `length`-byte payload of `0x01` bytes.
     fn push_len(length: usize) -> Vec<u8> {
@@ -711,7 +804,8 @@ mod tests {
     #[test]
     fn serialized_push_bounds_and_truncation() {
         let drop_then_true = script::Code(vec![0x75, 0x51]);
-        let check = |input: &[u8]| eval_script(input, &drop_then_true, &NullSignatureChecker());
+        let check =
+            |input: &[u8]| eval_script(input, &drop_then_true, &NullSignatureChecker(), NO_CHECKS);
         assert_eq!(check(&push_len(MAX_ARGUMENT_BYTES)), Ok(true));
         assert_eq!(
             check(&push_len(MAX_ARGUMENT_BYTES + 1)),
@@ -727,7 +821,8 @@ mod tests {
     #[test]
     fn longer_than_necessary_push_encodings_are_rejected() {
         let drop_then_true = script::Code(vec![0x75, 0x51]);
-        let check = |input: &[u8]| eval_script(input, &drop_then_true, &NullSignatureChecker());
+        let check =
+            |input: &[u8]| eval_script(input, &drop_then_true, &NullSignatureChecker(), NO_CHECKS);
         // The same single payload byte, encoded four ways. Only the direct push is minimal.
         assert_eq!(check(&[0x01, 0x20]), Ok(true));
         for wider in [
@@ -765,7 +860,7 @@ mod tests {
     fn extra_and_leftover_stack_items_are_rejected() {
         let true_script = script::Code(vec![0x51]);
         let check = |input: &[u8], program: &script::Code| {
-            eval_script(input, program, &NullSignatureChecker())
+            eval_script(input, program, &NullSignatureChecker(), NO_CHECKS)
         };
         let clean_stack = Err(Error::Script(script::Error::CleanStack));
         assert_eq!(check(&[], &true_script), Ok(true));
@@ -818,6 +913,7 @@ mod tests {
                         &input,
                         &script::Code(program.clone()),
                         &NullSignatureChecker(),
+                        NO_CHECKS,
                     ),
                     expected,
                     "input {input:?}, program {program:?}",
@@ -846,7 +942,7 @@ mod tests {
         for count in [201, 202] {
             let checker = CountingChecker(core::cell::Cell::new(0));
             let code = script::Code([0, 0, OP_CHECKPQSIG].repeat(count));
-            let result = eval_script(&[], &code, &checker);
+            let result = eval_script(&[], &code, &checker, NO_CHECKS);
             if count == 201 {
                 // Each check leaves its own result behind, which the clean-stack rule
                 // rejects only after all 201 operations ran.
@@ -889,6 +985,7 @@ mod tests {
                 input,
                 &script::Code(program.clone()),
                 &NullSignatureChecker(),
+                NO_CHECKS,
             )
         };
         assert_eq!(check(scanned.arguments()), Ok(true));
@@ -912,14 +1009,24 @@ mod tests {
         program.extend(vec![0x6d; (items - 1) / 2]);
         program.extend(vec![0x75; (items - 1) % 2]);
         assert_eq!(
-            eval_script(&input, &script::Code(program), &NullSignatureChecker()),
+            eval_script(
+                &input,
+                &script::Code(program),
+                &NullSignatureChecker(),
+                NO_CHECKS
+            ),
             Ok(true)
         );
         let mut program = duplicates;
         program.push(0x6b); // TOALTSTACK must not free the payload budget.
         program.extend_from_slice(&[0x6f, 0x6a]); // 3DUP crosses the bound before RETURN.
         assert!(matches!(
-            eval_script(&input, &script::Code(program), &NullSignatureChecker()),
+            eval_script(
+                &input,
+                &script::Code(program),
+                &NullSignatureChecker(),
+                NO_CHECKS
+            ),
             Err(Error::Script(script::Error::Interpreter(
                 Some(_),
                 interpreter::Error::StackBytes
@@ -929,6 +1036,7 @@ mod tests {
             &vec![0; 1001],
             &script::Code(vec![0x51]),
             &NullSignatureChecker(),
+            NO_CHECKS,
         )
         .is_err());
     }
@@ -939,6 +1047,7 @@ mod tests {
             input,
             &script::Code(program.to_vec()),
             &NullSignatureChecker(),
+            NO_CHECKS,
         ) {
             Err(Error::Script(script::Error::Interpreter(_, error))) => Some(error),
             _ => None,
@@ -952,6 +1061,7 @@ mod tests {
                     canonical,
                     &script::Code(program.to_vec()),
                     &NullSignatureChecker(),
+                    NO_CHECKS,
                 );
                 assert_eq!(run, Ok(true));
             }
@@ -976,6 +1086,7 @@ mod tests {
                 &[],
                 &script::Code(vec![0x00, 0x63, 0x52, 0x63, 0x68, 0x68, 0x51]),
                 &NullSignatureChecker(),
+                NO_CHECKS,
             ),
             Ok(true)
         );
@@ -986,6 +1097,7 @@ mod tests {
                 &[0x51],
                 &script::Code(one_equals.to_vec()),
                 &NullSignatureChecker(),
+                NO_CHECKS,
             ),
             Ok(true)
         );

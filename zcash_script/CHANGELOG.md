@@ -18,16 +18,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pq`, which evaluates the input scripts that spend post-quantum (PQ) transparent outputs, as the
   draft post-quantum transparent ZIP ([zcash/zips#1518](https://github.com/zcash/zips/pull/1518))
   specifies. It provides `pq::SpendingInput`, `pq::eval_script`, the `pq::SignatureChecker` trait,
-  `pq::signature_check_count` and `pq::Error`.
+  `pq::CheckBudget`, `pq::signature_check_count` and `pq::Error`.
   - `pq::OP_CHECKPQSIG`, `pq::OP_CHECKPQSIGVERIFY` and `pq::OP_CHECKPQSIGADD` (`0xba` to `0xbc`)
     check signatures in a PQ input script only. Legacy scripts still read these bytes as unknown
     opcodes.
   - `pq::SIGHASH_ALL` is the only hash type a PQ signature may name.
+  - `pq::CheckBudget` bounds the checks with a non-empty signature that an input may run: one per
+    signature size of its input script, and at most `pq::MAX_INPUT_CHECKS` (20).
+    `pq::signature_check_count`, an input's signature operation count, is the smaller of its
+    checking opcodes and its budget.
   - `pq::MAX_INPUT_SCRIPT_BYTES` (512 KiB), `pq::MAX_ARGUMENT_BYTES` (7,813),
     `pq::MAX_BODY_BYTES` (10,000) and `pq::MAX_STACK_BYTES` (1 MiB) bound a PQ input script and its
     evaluation.
-- `interpreter::Error::{PqLegacyCheckSig, PqMinimalIf, PqMultisig, PqNullFail, PqSignatureSize,
-  StackBytes}`
+- `interpreter::Error::{PqCheckBudget, PqLegacyCheckSig, PqMinimalIf, PqMultisig, PqNullFail,
+  PqSignatureSize, StackBytes}`
 
 ### Changed
 

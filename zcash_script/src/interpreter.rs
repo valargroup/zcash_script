@@ -100,6 +100,10 @@ pub enum Error {
     #[error("multisig opcodes are invalid in PQ scripts; use OP_CHECKPQSIGADD")]
     PqMultisig,
 
+    /// A PQ spend ran more signature checks than its input pays for.
+    #[error("PQ signature checks exceed the input's byte budget")]
+    PqCheckBudget,
+
     /// A non-empty PQ signature failed. Only an empty signature may evaluate to false.
     #[error("non-empty PQ signature failed")]
     PqNullFail,

@@ -2,20 +2,21 @@
 //! signature sizes.
 //!
 //! Each case takes the steps a node takes: [`SpendingInput::scan`] finds the body, and
-//! [`eval_script`] runs the body on the arguments. Checking the body against the output's
-//! commitment, and computing the digest a signature signs, are the caller's steps, so these
-//! cases leave them out.
+//! [`eval_script`] runs the body on the arguments under the input's [`CheckBudget`]. Checking
+//! the body against the output's commitment, and computing the digest a signature signs, are
+//! the caller's steps, so these cases leave them out.
 //!
 //! A stand-in checker replaces Bonsai. It requires Bonsai's key and signature sizes, and it
 //! accepts a signature that is the key repeated to [`SIGNATURE_BYTES`] bytes, followed by the
 //! hash type byte.
 
 use alloc::{vec, vec::Vec};
+use core::num::NonZeroUsize;
 
 use super::{
-    check_tests::push, eval_script, Error, SignatureChecker, SpendingInput, MAX_ARGUMENT_BYTES,
-    MAX_BODY_BYTES, MAX_STACK_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY,
-    SIGHASH_ALL,
+    check_tests::push, eval_script, signature_check_count, CheckBudget, Error, SignatureChecker,
+    SpendingInput, MAX_ARGUMENT_BYTES, MAX_BODY_BYTES, MAX_INPUT_CHECKS, MAX_STACK_BYTES,
+    OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
 };
 use crate::{interpreter, script};
 
@@ -23,6 +24,8 @@ use crate::{interpreter, script};
 const PUBLIC_KEY_BYTES: usize = 40;
 /// The size of a Bonsai signature, without its hash type byte.
 const SIGNATURE_BYTES: usize = 7_812;
+/// What each check costs from an input's check budget: one Bonsai signature.
+const CHECK_BYTES: NonZeroUsize = NonZeroUsize::new(SIGNATURE_BYTES).unwrap();
 
 const OP_0: u8 = 0x00;
 const OP_1: u8 = 0x51;
@@ -33,6 +36,8 @@ const OP_ENDIF: u8 = 0x68;
 const OP_RETURN: u8 = 0x6a;
 const OP_TOALTSTACK: u8 = 0x6b;
 const OP_DROP: u8 = 0x75;
+const OP_DUP: u8 = 0x76;
+const OP_NIP: u8 = 0x77;
 const OP_EQUALVERIFY: u8 = 0x88;
 const OP_NUMEQUAL: u8 = 0x9c;
 
@@ -89,13 +94,19 @@ fn input_script(arguments: &[Vec<u8>], body: &[u8]) -> Vec<u8> {
     input
 }
 
-/// Scans `input` and runs the body it reveals on its arguments.
+/// The check budget of an input script of `input_bytes`.
+fn check_budget(input_bytes: usize) -> CheckBudget {
+    CheckBudget::new(input_bytes, CHECK_BYTES)
+}
+
+/// Scans `input` and runs the body it reveals on its arguments, under its check budget.
 fn spend_with(input: &[u8], checker: &dyn SignatureChecker) -> Result<bool, Error> {
     let scanned = SpendingInput::scan(input)?;
     eval_script(
         scanned.arguments(),
         &script::Code(scanned.body().to_vec()),
         checker,
+        check_budget(scanned.input_bytes()),
     )
 }
 
@@ -120,6 +131,38 @@ fn single_key_body(key: &[u8]) -> Vec<u8> {
     let mut body = push(key);
     body.push(OP_CHECKPQSIG);
     body
+}
+
+/// `<K1> OP_CHECKPQSIG <K2> OP_CHECKPQSIGADD ... <Kn> OP_CHECKPQSIGADD <k> OP_NUMEQUAL`, the
+/// draft ZIP's k-of-n threshold body.
+fn threshold_body(keys: &[Vec<u8>], required: u8) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        body.extend(push(key));
+        body.push(if index == 0 {
+            OP_CHECKPQSIG
+        } else {
+            OP_CHECKPQSIGADD
+        });
+    }
+    body.extend(push(&[required]));
+    body.push(OP_NUMEQUAL);
+    body
+}
+
+/// The arguments for [`threshold_body`]: one slot per key, in reverse order of the keys, each
+/// the signature of a signer or an empty item.
+fn threshold_arguments(keys: &[Vec<u8>], signs: impl Fn(usize) -> bool) -> Vec<Vec<u8>> {
+    (0..keys.len())
+        .rev()
+        .map(|index| {
+            if signs(index) {
+                sign(&keys[index], SIGHASH_ALL)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
 }
 
 /// Each checking opcode, the empty and non-empty signatures it takes, and the keys it reads.
@@ -503,4 +546,97 @@ fn checklocktimeverify_uses_the_callers_lock_time_rule() {
     assert_eq!(interpreter_error(spend_at(50, true)), unsatisfied);
     // A time does not satisfy a height.
     assert_eq!(interpreter_error(spend_at(500_000_000, false)), unsatisfied);
+}
+
+/// The check budget, its cap of twenty checks, and the draft ZIP's threshold examples.
+#[test]
+fn check_budget_and_thresholds() {
+    let key1 = key(1);
+    let signature = sign(&key1, SIGHASH_ALL);
+
+    // The draft ZIP's worked example: a single-key spend takes an input script of 7,859 bytes,
+    // which allows one check.
+    let single_key = input_script(core::slice::from_ref(&signature), &single_key_body(&key1));
+    assert_eq!(single_key.len(), 7_859);
+    assert_eq!(check_budget(single_key.len()).max_checks(), 1);
+    assert_eq!(spend_raw(&single_key), Ok(true));
+
+    // One signature checked twice needs two signatures' worth of input script, 15,624 bytes.
+    // An argument below the signature pads the input script to the length under test. The
+    // signature operation count follows the budget, not the opcodes.
+    let copy_body = [
+        vec![OP_DUP],
+        push(&key1),
+        vec![OP_CHECKPQSIGVERIFY],
+        push(&key1),
+        vec![OP_CHECKPQSIG, OP_NIP],
+    ]
+    .concat();
+    let unpadded = input_script(&[vec![], signature.clone()], &copy_body).len();
+    for (input_bytes, expected, count) in [
+        (
+            2 * SIGNATURE_BYTES - 1,
+            Err(interpreter::Error::PqCheckBudget),
+            1,
+        ),
+        (2 * SIGNATURE_BYTES, Ok(true), 2),
+    ] {
+        // The pad's push prefix takes three bytes, where the empty item's took one.
+        let pad = vec![0x55; input_bytes - unpadded - 2];
+        let input = input_script(&[pad, signature.clone()], &copy_body);
+        assert_eq!(input.len(), input_bytes);
+        let result = spend_raw(&input);
+        match expected {
+            Ok(value) => assert_eq!(result, Ok(value), "{input_bytes} bytes"),
+            Err(error) => assert_eq!(
+                interpreter_error(result),
+                Some(error),
+                "{input_bytes} bytes"
+            ),
+        }
+        assert_eq!(
+            signature_check_count(&script::Code(copy_body.clone()), check_budget(input_bytes)),
+            count
+        );
+    }
+
+    // The draft ZIP's 2-of-3 body is 128 bytes. Exactly two signers pass, and the spend
+    // counts one signature operation for each signature it carries, not for each key. With
+    // two signatures the input script is 15,763 bytes.
+    let keys: Vec<_> = (1..=3).map(key).collect();
+    let body = threshold_body(&keys, 2);
+    assert_eq!(body.len(), 128);
+    for signers in 0u8..8 {
+        let arguments = threshold_arguments(&keys, |index| signers & (1 << index) != 0);
+        let input = input_script(&arguments, &body);
+        let count = signers.count_ones();
+        if count == 2 {
+            assert_eq!(input.len(), 15_763);
+        }
+        assert_eq!(spend_raw(&input), Ok(count == 2), "signers {signers:#05b}");
+        assert_eq!(
+            signature_check_count(&script::Code(body.clone()), check_budget(input.len())),
+            count
+        );
+    }
+
+    // A 20-of-21 with twenty signatures and one empty item runs twenty checks and passes. A
+    // 21-of-21 needs a twenty-first check, which fails before its signature is verified,
+    // though the input script carries the bytes to pay for it.
+    let keys: Vec<_> = (1..=21).map(key).collect();
+    for (required, expected) in [(20, Ok(true)), (21, Err(interpreter::Error::PqCheckBudget))] {
+        let body = threshold_body(&keys, required);
+        let arguments = threshold_arguments(&keys, |index| index < usize::from(required));
+        let input = input_script(&arguments, &body);
+        assert!(input.len() / SIGNATURE_BYTES >= usize::from(required));
+        let result = spend_raw(&input);
+        match expected {
+            Ok(value) => assert_eq!(result, Ok(value), "{required}-of-21"),
+            Err(error) => assert_eq!(interpreter_error(result), Some(error), "{required}-of-21"),
+        }
+        assert_eq!(
+            signature_check_count(&script::Code(body), check_budget(input.len())),
+            MAX_INPUT_CHECKS as u32
+        );
+    }
 }

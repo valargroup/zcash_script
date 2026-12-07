@@ -1,5 +1,5 @@
-//! Tests of the PQ check opcodes: the rules on signatures and keys, and that legacy scripts
-//! keep their meaning.
+//! Tests of the PQ check opcodes: what they cost, the limits on how many run, the rules
+//! on signatures and keys, and that legacy scripts keep their meaning.
 //!
 //! A stand-in signer keeps these exact and fast: a signature is valid when every byte but its
 //! last, the hash type, equals the first byte of its four-byte key, and every check with a
@@ -7,18 +7,19 @@
 //! outcome and how much cryptography ran.
 
 use alloc::{vec, vec::Vec};
-use core::cell::Cell;
+use core::{cell::Cell, num::NonZeroUsize};
 
 use super::{
-    eval_script, signature_check_count, Error, SignatureChecker, OP_CHECKPQSIG, OP_CHECKPQSIGADD,
-    OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
+    checking_opcode_count, eval_script, signature_check_count, CheckBudget, Error,
+    SignatureChecker, MAX_INPUT_CHECKS, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY,
+    SIGHASH_ALL,
 };
 use crate::{
     interpreter::{self, Flags},
     script,
 };
 
-/// The stand-in signature size.
+/// The stand-in signature size: what each check costs.
 const SIG: usize = 100;
 const KEY: usize = 4;
 
@@ -33,6 +34,12 @@ const CHECKMULTISIG: u8 = 0xae;
 const CHECKMULTISIGVERIFY: u8 = 0xaf;
 const NUMEQUAL: u8 = 0x9c;
 const NOT: u8 = 0x91;
+const DUP: u8 = 0x76;
+const DROP: u8 = 0x75;
+const SWAP: u8 = 0x7c;
+const OVER: u8 = 0x78;
+const NIP: u8 = 0x77;
+const TWO_DUP: u8 = 0x6e;
 const IF: u8 = 0x63;
 const ENDIF: u8 = 0x68;
 
@@ -112,12 +119,21 @@ fn number(n: u8) -> u8 {
     0x50 + n
 }
 
-/// Runs `body` on `arguments` (bottom of the stack first).
+/// Runs `body` on `arguments` (bottom of the stack first), budgeted as a real input would
+/// be: the serialized arguments and the pushed body together.
 fn run(arguments: &[Vec<u8>], body: &[u8]) -> (Result<bool, Error>, usize) {
     let input: Vec<u8> = arguments.iter().flat_map(|item| push(item)).collect();
+    let budget = budget(arguments, body);
     let signer = Signer::new();
-    let result = eval_script(&input, &script::Code(body.to_vec()), &signer);
+    let result = eval_script(&input, &script::Code(body.to_vec()), &signer, budget);
     (result, signer.checks.get())
+}
+
+/// The budget of a real input carrying these arguments and this body.
+fn budget(arguments: &[Vec<u8>], body: &[u8]) -> CheckBudget {
+    let input_bytes =
+        arguments.iter().map(|item| push(item).len()).sum::<usize>() + push(body).len();
+    CheckBudget::new(input_bytes, NonZeroUsize::new(SIG).unwrap())
 }
 
 fn failed_with(result: &Result<bool, Error>, expected: interpreter::Error) -> bool {
@@ -146,8 +162,8 @@ fn slots(signers: &[Option<u8>]) -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn a_k_of_n_runs_exactly_k_checks() {
-    // Well past the twenty keys CHECKMULTISIG allows.
+fn a_k_of_n_runs_exactly_k_checks_up_to_the_input_cap() {
+    // Well past the twenty keys CHECKMULTISIG allows, and the twenty checks an input may run.
     let n = 30u8;
     let keys: Vec<_> = (1..=n).map(key).collect();
     for required in 1..=n {
@@ -162,13 +178,53 @@ fn a_k_of_n_runs_exactly_k_checks() {
         let signed = signers.iter().flatten().count();
         let arguments = slots(&signers);
         let (result, checks) = run(&arguments, &body);
-        assert_eq!(signature_check_count(&script::Code(body)), u32::from(n));
+        assert_eq!(checking_opcode_count(&script::Code(body)), u32::from(n));
+        if signed > MAX_INPUT_CHECKS {
+            // Every signature pays for its check, but no input runs more than the cap.
+            assert!(
+                failed_with(&result, interpreter::Error::PqCheckBudget),
+                "{required}-of-{n}"
+            );
+            assert_eq!(checks, MAX_INPUT_CHECKS, "{required}-of-{n}");
+            continue;
+        }
         assert_eq!(checks, signed, "{required}-of-{n}");
         assert_eq!(
             result,
             Ok(signed == usize::from(required)),
             "{required}-of-{n}"
         );
+    }
+}
+
+#[test]
+fn no_input_runs_more_than_twenty_checks_however_large() {
+    // The spec's cap: min(floor(L / signature size), 20).
+    assert_eq!(MAX_INPUT_CHECKS, 20);
+    let per_check = NonZeroUsize::new(SIG).unwrap();
+    assert_eq!(
+        CheckBudget::new(19 * SIG + SIG - 1, per_check).max_checks(),
+        19
+    );
+    assert_eq!(CheckBudget::new(20 * SIG, per_check).max_checks(), 20);
+    assert_eq!(CheckBudget::new(21 * SIG, per_check).max_checks(), 20);
+    assert_eq!(CheckBudget::new(usize::MAX, per_check).max_checks(), 20);
+
+    // A 20-of-20 with every signature passes; a 21-of-21 with every signature carries the
+    // bytes for 21 checks but stops at the twenty-first, before its signature is checked.
+    for (n, passes) in [(20u8, true), (21, false)] {
+        let keys: Vec<_> = (1..=n).map(key).collect();
+        let body = threshold(&keys, n);
+        let signers: Vec<_> = (1..=n).map(Some).collect();
+        let arguments = slots(&signers);
+        assert!(budget(&arguments, &body).max_checks() == MAX_INPUT_CHECKS);
+        let (result, checks) = run(&arguments, &body);
+        if passes {
+            assert_eq!((result, checks), (Ok(true), 20));
+        } else {
+            assert!(failed_with(&result, interpreter::Error::PqCheckBudget));
+            assert_eq!(checks, MAX_INPUT_CHECKS);
+        }
     }
 }
 
@@ -193,6 +249,124 @@ fn every_k_of_n_with_k_signers_passes() {
     let (result, checks) = run(&slots(&[Some(2), Some(1), None, None, None]), &body);
     assert!(failed_with(&result, interpreter::Error::PqNullFail));
     assert_eq!(checks, 1, "the spend stops at the first failed signature");
+}
+
+#[test]
+fn checking_a_copied_signature_is_over_budget() {
+    // DUP <A> CHECKSIGVERIFY <A> CHECKSIG: one signature, checked twice.
+    let mut body = vec![DUP];
+    body.extend(push(&key(1)));
+    body.push(CHECKSIGVERIFY);
+    body.extend(push(&key(1)));
+    body.push(CHECKSIG);
+    let (result, checks) = run(&[sig(1)], &body);
+    assert!(failed_with(&result, interpreter::Error::PqCheckBudget));
+    assert_eq!(checks, 1, "the copy is refused before its check runs");
+    // The same body is fine when the copy is not a copy.
+    let mut honest = vec![];
+    honest.extend(push(&key(1)));
+    honest.push(CHECKSIGVERIFY);
+    honest.extend(push(&key(1)));
+    honest.push(CHECKSIG);
+    assert_eq!(run(&[sig(1), sig(1)], &honest), (Ok(true), 2));
+}
+
+#[test]
+fn checks_of_a_copied_signature_stop_at_the_budget() {
+    // <A> then (2DUP CHECKSIGVERIFY) x 99 then CHECKSIG: 199 operations, 100 checks of one
+    // signature.
+    let mut verify_copies = push(&key(1));
+    for _ in 0..99 {
+        verify_copies.extend([TWO_DUP, CHECKSIGVERIFY]);
+    }
+    verify_copies.push(CHECKSIG);
+
+    // The CHECKSIGADD form: 0, then (OVER SWAP <A> CHECKSIGADD) x 60, NIP, then count = 60.
+    let mut add_copies = vec![0x00];
+    for _ in 0..60 {
+        add_copies.extend([OVER, SWAP]);
+        add_copies.extend(push(&key(1)));
+        add_copies.push(CHECKSIGADD);
+    }
+    add_copies.push(NIP);
+    add_copies.extend(push(&[60]));
+    add_copies.push(NUMEQUAL);
+
+    for (body, intended) in [(verify_copies, 100u32), (add_copies, 60)] {
+        assert_eq!(checking_opcode_count(&script::Code(body.clone())), intended);
+        // Every byte of the input pays, the revealed script's included, so the long script
+        // buys a few checks of its own here; with real signature sizes a script (at most
+        // 10,000 bytes) is worth at most one. What it cannot do is run more checks than
+        // its bytes pay for.
+        let affordable = budget(&[sig(1)], &body).max_checks();
+        assert!(affordable < intended as usize);
+        // The signature operation count is what the bytes pay for, not the copies.
+        assert_eq!(
+            signature_check_count(&script::Code(body.clone()), budget(&[sig(1)], &body)),
+            affordable as u32
+        );
+        let (result, checks) = run(&[sig(1)], &body);
+        assert!(failed_with(&result, interpreter::Error::PqCheckBudget));
+        assert_eq!(
+            checks, affordable,
+            "the first check past the budget never runs"
+        );
+    }
+}
+
+/// `SWAP DROP`, which discards a junk argument, then `copies` checks of the one signature.
+fn padded_body(copies: usize) -> Vec<u8> {
+    let mut body = vec![SWAP, DROP];
+    for _ in 1..copies {
+        body.push(DUP);
+        body.extend(push(&key(1)));
+        body.push(CHECKSIGVERIFY);
+    }
+    body.extend(push(&key(1)));
+    body.push(CHECKSIG);
+    body
+}
+
+/// Runs [`padded_body`] on `<junk> <sig>`.
+fn padded(junk: usize, copies: usize) -> (Result<bool, Error>, usize) {
+    run(&[vec![0xee; junk], sig(1)], &padded_body(copies))
+}
+
+/// The serialized size of the input [`padded`] runs.
+fn padded_input_bytes(junk: usize, copies: usize) -> usize {
+    push(&vec![0xee; junk]).len() + push(&sig(1)).len() + push(&padded_body(copies)).len()
+}
+
+#[test]
+fn padding_buys_checks_only_at_the_price_of_a_signature() {
+    for copies in [2, 3, 5] {
+        // The least junk that pays for every check, found by search, since push prefixes
+        // grow with the junk.
+        let junk = (0..copies * SIG)
+            .find(|&junk| padded_input_bytes(junk, copies) >= copies * SIG)
+            .unwrap();
+        assert_eq!(padded(junk, copies), (Ok(true), copies), "{copies} checks");
+        // A byte less, and the last check is refused before it runs.
+        let (result, checks) = padded(junk - 1, copies);
+        assert!(failed_with(&result, interpreter::Error::PqCheckBudget));
+        assert_eq!(checks, copies - 1);
+        // Never more checks than the input's bytes divided by the signature size.
+        assert!(padded_input_bytes(junk, copies) / SIG >= copies);
+        assert!(padded_input_bytes(junk - 1, copies) / SIG < copies);
+    }
+}
+
+#[test]
+fn empty_signatures_are_free() {
+    // 99 declined checks and a true result: no budget is needed for any of them.
+    let mut body = Vec::new();
+    for _ in 0..99 {
+        body.push(0x00);
+        body.extend(push(&key(1)));
+        body.extend([CHECKSIG, DROP]);
+    }
+    body.push(number(1));
+    assert_eq!(run(&[], &body), (Ok(true), 0));
 }
 
 #[test]
@@ -370,13 +544,40 @@ fn legacy_scripts_keep_their_meaning_for_every_opcode() {
 fn the_check_count_covers_every_branch_and_stops_where_parsing_does() {
     let mut body = push(&key(1));
     body.extend([CHECKSIG, IF, CHECKSIGVERIFY, 0x67, CHECKSIGADD, ENDIF]);
-    assert_eq!(signature_check_count(&script::Code(body.clone())), 3);
+    assert_eq!(checking_opcode_count(&script::Code(body.clone())), 3);
     // A disabled opcode adds nothing and counting continues past it.
     body.extend([0x7e, CHECKSIG]);
-    assert_eq!(signature_check_count(&script::Code(body.clone())), 4);
+    assert_eq!(checking_opcode_count(&script::Code(body.clone())), 4);
     // A truncated push ends it.
     body.extend([0x4c, 0x05, CHECKSIG]);
-    assert_eq!(signature_check_count(&script::Code(body)), 4);
+    assert_eq!(checking_opcode_count(&script::Code(body)), 4);
+}
+
+#[test]
+fn the_signature_operation_count_is_the_smaller_of_opcodes_and_budget() {
+    // A threshold counts the checks its signatures pay for, not its keys.
+    let keys: Vec<_> = (1..=3).map(key).collect();
+    let body = threshold(&keys, 2);
+    for (signers, count) in [
+        (&[Some(1), Some(2), None][..], 2),
+        (&[Some(1), Some(2), Some(3)], 3),
+    ] {
+        let arguments = slots(signers);
+        assert_eq!(
+            signature_check_count(&script::Code(body.clone()), budget(&arguments, &body)),
+            count,
+            "{signers:?}"
+        );
+    }
+    // However large the input, a body counts its checking opcodes, up to the input cap.
+    let unlimited = CheckBudget::new(usize::MAX, NonZeroUsize::new(SIG).unwrap());
+    assert_eq!(signature_check_count(&script::Code(body), unlimited), 3);
+    let keys: Vec<_> = (1..=30).map(key).collect();
+    let body = threshold(&keys, 30);
+    assert_eq!(
+        signature_check_count(&script::Code(body), unlimited),
+        MAX_INPUT_CHECKS as u32
+    );
 }
 
 /// Each checking opcode with `signature` for key 1, and the count operand where it takes one.
@@ -433,6 +634,34 @@ fn every_checking_opcode_requires_sighash_all_before_the_signer_runs() {
         );
         assert_eq!(checks, 0, "{opcode:#x}");
     }
+}
+
+/// A check is charged to the input's byte budget before its signature is examined, and the
+/// hash type is part of the signature. So a refused hash type in an input that cannot pay for
+/// the check is reported as over budget, and as a refused hash type only once it is paid for.
+#[test]
+fn a_refused_hash_type_is_reported_after_the_budget_charge() {
+    let mut body = push(&key(1));
+    body.push(CHECKSIG);
+    let mut renamed = sig(1);
+    *renamed.last_mut().unwrap() = 0x81;
+    let run_with = |input_bytes| {
+        let signer = Signer::new();
+        let budget = CheckBudget::new(input_bytes, NonZeroUsize::new(SIG).unwrap());
+        let result = eval_script(
+            &push(&renamed),
+            &script::Code(body.clone()),
+            &signer,
+            budget,
+        );
+        (result, signer.checks.get())
+    };
+    let (result, checks) = run_with(SIG - 1);
+    assert!(failed_with(&result, interpreter::Error::PqCheckBudget));
+    assert_eq!(checks, 0);
+    let (result, checks) = run_with(SIG);
+    assert!(failed_with(&result, interpreter::Error::SigHashNotAll));
+    assert_eq!(checks, 0);
 }
 
 #[test]
