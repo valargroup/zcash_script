@@ -30,8 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `pq::MAX_INPUT_SCRIPT_BYTES` (174,080), `pq::MAX_ARGUMENT_BYTES` (7,813),
     `pq::MAX_BODY_BYTES` (10,000) and `pq::MAX_STACK_BYTES` (1 MiB) bound a PQ input script and its
     evaluation.
-- `interpreter::Error::{PqCheckBudget, PqLegacyCheckSig, PqMinimalIf, PqMultisig, PqNullFail,
-  PqSignatureSize, StackBytes}`
+  - `OP_RIPEMD160`, `OP_SHA1` and `OP_HASH160` are invalid anywhere in a PQ script, executed or not.
+    Legacy scripts keep all three.
+- `interpreter::Error::{Pq160BitHash, PqCheckBudget, PqLegacyCheckSig, PqMinimalIf, PqMultisig,
+  PqNullFail, PqSignatureSize, StackBytes}`
 
 ### Changed
 
