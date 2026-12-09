@@ -7,8 +7,7 @@
 //! the caller's steps, so these cases leave them out.
 //!
 //! A stand-in checker replaces Bonsai. It requires Bonsai's key and signature sizes, and it
-//! accepts a signature that is the key repeated to [`SIGNATURE_BYTES`] bytes, followed by the
-//! hash type byte.
+//! accepts a signature that is the key repeated to [`SIGNATURE_BYTES`] bytes.
 
 use alloc::{vec, vec::Vec};
 use core::num::NonZeroUsize;
@@ -22,7 +21,7 @@ use crate::{interpreter, script};
 
 /// The size of a Bonsai public key.
 const PUBLIC_KEY_BYTES: usize = 40;
-/// The size of a Bonsai signature, without its hash type byte.
+/// The size of a Bonsai signature.
 const SIGNATURE_BYTES: usize = 7_812;
 /// What each check costs from an input's check budget: one Bonsai signature.
 const CHECK_BYTES: NonZeroUsize = NonZeroUsize::new(SIGNATURE_BYTES).unwrap();
@@ -58,10 +57,10 @@ impl SignatureChecker for StandIn {
         if signature.is_empty() {
             return Ok(false);
         }
-        if signature.len() != SIGNATURE_BYTES + 1 {
+        if signature.len() != SIGNATURE_BYTES {
             return Err(interpreter::Error::PqSignatureSize);
         }
-        Ok(signature[..SIGNATURE_BYTES]
+        Ok(signature
             .iter()
             .eq(public_key.iter().cycle().take(SIGNATURE_BYTES)))
     }
@@ -78,14 +77,9 @@ fn key(id: u8) -> Vec<u8> {
         .collect()
 }
 
-/// The stand-in signature by `key`, naming `hash_type`.
-fn sign(key: &[u8], hash_type: u8) -> Vec<u8> {
-    key.iter()
-        .copied()
-        .cycle()
-        .take(SIGNATURE_BYTES)
-        .chain([hash_type])
-        .collect()
+/// The stand-in signature by `key`.
+fn sign(key: &[u8]) -> Vec<u8> {
+    key.iter().copied().cycle().take(SIGNATURE_BYTES).collect()
 }
 
 /// An input script that pushes `arguments`, bottom of the stack first, then `body`.
@@ -158,7 +152,7 @@ fn threshold_arguments(keys: &[Vec<u8>], signs: impl Fn(usize) -> bool) -> Vec<V
         .rev()
         .map(|index| {
             if signs(index) {
-                sign(&keys[index], SIGHASH_ALL)
+                sign(&keys[index])
             } else {
                 Vec::new()
             }
@@ -184,7 +178,7 @@ fn checking_opcodes_and_signatures() {
         ("OP_CHECKPQSIGVERIFY", &verify_body),
         ("OP_CHECKPQSIGADD", &add_body),
     ] {
-        let good = sign(&key1, SIGHASH_ALL);
+        let good = sign(&key1);
         assert_eq!(
             spend(core::slice::from_ref(&good), body),
             Ok(true),
@@ -194,11 +188,11 @@ fn checking_opcodes_and_signatures() {
         // A non-empty signature that fails is fatal under every opcode.
         let mut flipped = good.clone();
         flipped[100] ^= 0x01;
-        let short = [vec![1; SIGNATURE_BYTES - 1], vec![SIGHASH_ALL]].concat();
+        let short = good[..good.len() - 1].to_vec();
         for (name, bad, expected) in [
             (
                 "wrong key",
-                sign(&key(2), SIGHASH_ALL),
+                sign(&key(2)),
                 Some(interpreter::Error::PqNullFail),
             ),
             ("bit-flipped", flipped, Some(interpreter::Error::PqNullFail)),
@@ -207,16 +201,6 @@ fn checking_opcodes_and_signatures() {
                 short,
                 Some(interpreter::Error::PqSignatureSize),
             ),
-            (
-                "hash type 0x02",
-                sign(&key1, 0x02),
-                Some(interpreter::Error::SigHashNotAll),
-            ),
-            (
-                "hash type 0x81",
-                sign(&key1, 0x81),
-                Some(interpreter::Error::SigHashNotAll),
-            ),
         ] {
             assert_eq!(
                 interpreter_error(spend(&[bad], body)),
@@ -224,16 +208,9 @@ fn checking_opcodes_and_signatures() {
                 "{label} must reject a signature with the {name}"
             );
         }
-        // A byte that is no hash type at all fails its strict decoding.
-        for hash_type in [0x00, 0xff] {
-            assert!(
-                matches!(
-                    interpreter_error(spend(&[sign(&key1, hash_type)], body)),
-                    Some(interpreter::Error::SignatureEncoding(_))
-                ),
-                "{label} must reject hash type {hash_type:#04x}"
-            );
-        }
+        let mut suffixed = good;
+        suffixed.push(SIGHASH_ALL);
+        assert_eq!(spend(&[suffixed], body), Err(Error::PushSize));
     }
 
     // An empty signature is free and false: OP_CHECKPQSIG pushes an empty item,
@@ -286,10 +263,7 @@ fn checking_opcodes_and_signatures() {
         (&[0xff, 0xff, 0xff, 0x7f], &[0x00, 0x00, 0x00, 0x80, 0x00]),
     ] {
         assert_eq!(
-            spend(
-                &[sign(&key1, SIGHASH_ALL), n.to_vec()],
-                &add_equals(expected)
-            ),
+            spend(&[sign(&key1), n.to_vec()], &add_equals(expected)),
             Ok(true),
             "{n:?} + 1"
         );
@@ -336,8 +310,8 @@ fn input_script_limits_and_opcodes() {
     }
     assert_eq!(spend_raw(&[0x4c, 0x05, 0xaa]), Err(Error::TruncatedPush));
 
-    // Arguments of up to 7,813 bytes, a signature and its hash type.
-    assert_eq!(MAX_ARGUMENT_BYTES, SIGNATURE_BYTES + 1);
+    // Arguments of up to 7,812 bytes, the signature length.
+    assert_eq!(MAX_ARGUMENT_BYTES, SIGNATURE_BYTES);
     for (bytes, expected) in [
         (MAX_ARGUMENT_BYTES - 1, Ok(true)),
         (MAX_ARGUMENT_BYTES, Ok(true)),
@@ -553,12 +527,12 @@ fn checklocktimeverify_uses_the_callers_lock_time_rule() {
 #[test]
 fn check_budget_and_thresholds() {
     let key1 = key(1);
-    let signature = sign(&key1, SIGHASH_ALL);
+    let signature = sign(&key1);
 
-    // The draft ZIP's worked example: a single-key spend takes an input script of 7,859 bytes,
+    // The draft ZIP's worked example: a single-key spend takes an input script of 7,858 bytes,
     // which allows one check.
     let single_key = input_script(core::slice::from_ref(&signature), &single_key_body(&key1));
-    assert_eq!(single_key.len(), 7_859);
+    assert_eq!(single_key.len(), 7_858);
     assert_eq!(check_budget(single_key.len()).max_checks(), 1);
     assert_eq!(spend_raw(&single_key), Ok(true));
 
@@ -603,7 +577,7 @@ fn check_budget_and_thresholds() {
 
     // The draft ZIP's 2-of-3 body is 128 bytes. Exactly two signers pass, and the spend
     // counts one signature operation for each signature it carries, not for each key. With
-    // two signatures the input script is 15,763 bytes.
+    // two signatures the input script is 15,761 bytes.
     let keys: Vec<_> = (1..=3).map(key).collect();
     let body = threshold_body(&keys, 2);
     assert_eq!(body.len(), 128);
@@ -612,7 +586,7 @@ fn check_budget_and_thresholds() {
         let input = input_script(&arguments, &body);
         let count = signers.count_ones();
         if count == 2 {
-            assert_eq!(input.len(), 15_763);
+            assert_eq!(input.len(), 15_761);
         }
         assert_eq!(spend_raw(&input), Ok(count == 2), "signers {signers:#05b}");
         assert_eq!(
